@@ -15,8 +15,8 @@ void test_invalid_path() {
     std::cout << "\n--- 测试无效路径 ---" << std::endl;
     
     try {
-        // 尝试使用无效路径创建实例
-        Buried* buried = Buried_Create("/invalid/path/that/does/not/exist");
+        // 空路径不可用
+        Buried* buried = Buried_Create("");
         if (!buried) {
             std::cout << "   ❌ 预期错误: 无效路径创建失败" << std::endl;
         } else {

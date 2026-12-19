@@ -3,104 +3,92 @@
 #include <filesystem>
 
 #include "common/common_service.h"
-#include "context/context.h"
 #include "report/buried_report.h"
-#include "spdlog/sinks/basic_file_sink.h"
-#include "spdlog/sinks/stdout_color_sinks.h"
+#include "spdlog/sinks/rotating_file_sink.h"
 #include "spdlog/spdlog.h"
 #include "third_party/nlohmann/json.hpp"
 
 void Buried::InitWorkPath_(const std::string& work_dir) {
-  std::filesystem::path _work_dir(work_dir);
-  if (!std::filesystem::exists(_work_dir)) {
-    std::filesystem::create_directories(_work_dir);
-  }
-
-  work_path_ = _work_dir / "buried";
-  if (!std::filesystem::exists(work_path_)) {
-    std::filesystem::create_directories(work_path_);
-  }
+  work_path_ = std::filesystem::absolute(std::u8string(work_dir.begin(), work_dir.end())) / "buried";
+  std::filesystem::create_directories(work_path_);
 }
 
 void Buried::InitLogger_() {
-  auto console_sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
-
-  std::filesystem::path _log_dir = work_path_ / "buried.log";
-  auto file_sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(
-      _log_dir.string(), true);
-
-  logger_ = std::shared_ptr<spdlog::logger>(
-      new spdlog::logger("buried_sink", {console_sink, file_sink}));
-
-  // ref: https://github.com/gabime/spdlog/wiki/3.-Custom-formatting
-  logger_->set_pattern("[%c] [%s:%#] [%l] %v");
-  logger_->set_level(spdlog::level::trace);
+  const auto file = work_path_ / "buried.log";
+#ifdef SPDLOG_WCHAR_FILENAMES
+  const auto& name = file.native();
+#else
+  const auto name = file.string();
+#endif
+  auto sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(name, 2 * 1024 * 1024, 3);
+  logger_ = std::make_shared<spdlog::logger>("buried", std::move(sink));
+  logger_->set_level(spdlog::level::warn);
+  logger_->flush_on(spdlog::level::err);
 }
 
 std::shared_ptr<spdlog::logger> Buried::Logger() { return logger_; }
 
 Buried::Buried(const std::string& work_dir) {
-  buried::Context::GetGlobalContext().Start();
   InitWorkPath_(work_dir);
   InitLogger_();
-
-  SPDLOG_LOGGER_INFO(Logger(), "Buried init success");
 }
 
-Buried::~Buried() {}
+Buried::~Buried() = default;
 
 BuriedResult Buried::Start(const Config& config) {
-  buried::CommonService common_service;
-  common_service.host = config.host;
-  common_service.port = config.port;
-  common_service.topic = config.topic;
-  common_service.user_id = config.user_id;
-  common_service.app_version = config.app_version;
-  common_service.app_name = config.app_name;
-  common_service.custom_data = nlohmann::json::parse(config.custom_data);
-
-  buried_report_ = std::make_unique<buried::BuriedReport>(
-      logger_, std::move(common_service), work_path_.string());
-  buried_report_->Start();
-  
-  // 应用配置中的上传参数
-  if (config.upload_batch_size > 0 || config.upload_interval_ms > 0) {
-    bool success = buried_report_->SetUploadConfig(config.upload_batch_size, config.upload_interval_ms);
-    if (!success) {
-      SPDLOG_LOGGER_WARN(logger_, "Failed to apply upload config: batch_size={}, interval_ms={}", 
-                         config.upload_batch_size, config.upload_interval_ms);
-    }
+  if (buried_report_) {
+    return kBuriedError;
   }
-  
-  return BuriedResult::kBuriedOk;
+  if (!buried::BuriedReport::ValidConfig(config.upload_batch_size, config.upload_interval_ms)) {
+    return kBuriedInvalidParam;
+  }
+  auto custom = config.custom_data.empty() ? nlohmann::json::object()
+                                           : nlohmann::json::parse(config.custom_data, nullptr, false);
+  if (custom.is_discarded()) {
+    return kBuriedInvalidParam;
+  }
+
+  buried::CommonService service;
+  service.host = config.host;
+  service.port = config.port;
+  service.topic = config.topic;
+  service.user_id = config.user_id;
+  service.app_version = config.app_version;
+  service.app_name = config.app_name;
+  service.custom_data = std::move(custom);
+
+  try {
+    auto reporter = std::make_unique<buried::BuriedReport>(logger_, std::move(service), work_path_);
+    reporter->SetUploadConfig(config.upload_batch_size, config.upload_interval_ms);
+    reporter->Start();
+    buried_report_ = std::move(reporter);
+    return kBuriedOk;
+  } catch (const std::invalid_argument&) {
+    return kBuriedInvalidParam;
+  } catch (const std::exception& e) {
+    logger_->error("Failed to start reporter: {}", e.what());
+    return kBuriedError;
+  }
 }
 
-BuriedResult Buried::Report(std::string title, std::string data,
-                            uint32_t priority) {
-  buried::BuriedData buried_data;
-  buried_data.title = std::move(title);
-  buried_data.data = std::move(data);
-  buried_data.priority = priority;
-  buried_report_->InsertData(buried_data);
-  return BuriedResult::kBuriedOk;
+BuriedResult Buried::Report(std::string title, std::string data, uint32_t priority) {
+  if (!buried_report_ || !buried_report_->InsertData({std::move(title), std::move(data), priority})) {
+    return kBuriedError;
+  }
+  return kBuriedOk;
 }
+
+BuriedResult Buried::Flush() { return buried_report_ && buried_report_->Flush() ? kBuriedOk : kBuriedError; }
 
 BuriedResult Buried::SetUploadConfig(uint32_t batch_size, uint32_t interval_ms) {
-  if (!buried_report_) {
-    SPDLOG_LOGGER_ERROR(logger_, "BuriedReport not initialized, call Start() first");
-    return BuriedResult::kBuriedError;
-  }
-  
-  bool success = buried_report_->SetUploadConfig(batch_size, interval_ms);
-  return success ? BuriedResult::kBuriedOk : BuriedResult::kBuriedError;
+  return buried_report_ && buried_report_->SetUploadConfig(batch_size, interval_ms) ? kBuriedOk
+                                                                                    : kBuriedError;
 }
 
 BuriedResult Buried::GetUploadConfig(uint32_t* batch_size, uint32_t* interval_ms) {
   if (!buried_report_) {
-    SPDLOG_LOGGER_ERROR(logger_, "BuriedReport not initialized, call Start() first");
-    return BuriedResult::kBuriedError;
+    return kBuriedError;
   }
-  
   buried_report_->GetUploadConfig(batch_size, interval_ms);
-  return BuriedResult::kBuriedOk;
+  return kBuriedOk;
 }

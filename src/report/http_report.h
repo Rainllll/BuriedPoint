@@ -1,49 +1,40 @@
 #pragma once
 
-#include <stdint.h>
-
+#include <cstdint>
 #include <memory>
+#include <stop_token>
 #include <string>
-
-namespace spdlog {
-class logger;
-}
 
 namespace buried {
 
+struct HttpTarget {
+  std::string host;
+  uint16_t port;
+  std::string path;
+  bool secure;
+
+  static HttpTarget Parse(std::string host, const std::string& port, std::string topic);
+};
+
+struct HttpResponse {
+  static constexpr size_t kMaxBytes = 64 * 1024;
+  unsigned status = 0;
+  std::string body;
+
+  bool Acknowledged() const;
+};
+
+// A session is reused by one upload worker. Cancellation never discards the batch.
 class HttpReporter {
  public:
-  explicit HttpReporter(std::shared_ptr<spdlog::logger> logger);
+  explicit HttpReporter(HttpTarget target);
+  ~HttpReporter();
 
-  HttpReporter& Host(const std::string& host) {
-    host_ = host;
-    return *this;
-  }
-
-  HttpReporter& Topic(const std::string& topic) {
-    topic_ = topic;
-    return *this;
-  }
-
-  HttpReporter& Port(const std::string& port) {
-    port_ = port;
-    return *this;
-  }
-
-  HttpReporter& Body(const std::string& body) {
-    body_ = body;
-    return *this;
-  }
-
-  bool Report();
+  HttpResponse Report(std::string body, std::stop_token stop);
 
  private:
-  std::string host_;
-  std::string topic_;
-  std::string port_;
-  std::string body_;
-
-  std::shared_ptr<spdlog::logger> logger_;
+  class Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace buried

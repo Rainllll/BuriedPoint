@@ -1,272 +1,324 @@
 #include "report/buried_report.h"
 
+#include <algorithm>
 #include <chrono>
-#include <filesystem>
-#include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <mutex>
+#include <stdexcept>
+#include <thread>
+#include <utility>
+#include <vector>
 
-#include "boost/asio/deadline_timer.hpp"
-#include "boost/asio/io_service.hpp"
-#include "context/context.h"
 #include "crypt/crypt.h"
 #include "database/database.h"
 #include "report/http_report.h"
-#include "spdlog/sinks/stdout_color_sinks.h"
+#include "report/queue_lock.h"
 #include "spdlog/spdlog.h"
 
 namespace buried {
+namespace {
 
-static const char kDbName[] = "buried.db";
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+using WallClock = std::chrono::system_clock;
+using Json = nlohmann::json;
+constexpr size_t kMaxPending = 4096;
+constexpr size_t kWriteBatch = 64;
+
+struct Event {
+  BuriedData data;
+  WallClock::time_point created;
+};
+
+const std::string& CacheKey() {
+  static const auto key = AESCrypt::GetKey("buried_salt", "buried_password");
+  if (key.empty()) {
+    throw std::runtime_error("Cannot initialize cache codec");
+  }
+  return key;
+}
+
+Json Metadata(const CommonService& service, BuriedDb& db) {
+  return {{"user_id", service.user_id},
+          {"app_version", service.app_version},
+          {"app_name", service.app_name},
+          {"custom_data", service.custom_data},
+          {"system_version", service.system_version},
+          {"device_name", service.device_name},
+          {"device_id", db.GetOrCreateDeviceId(service.device_id)},
+          {"buried_version", service.buried_version},
+          {"lifecycle_id", service.lifecycle_id},
+          {"process_time", CommonService::GetProcessTime()}};
+}
+
+}  // namespace
 
 class BuriedReportImpl {
  public:
-  BuriedReportImpl(std::shared_ptr<spdlog::logger> logger,
-                   CommonService common_service, std::string work_path)
-      : logger_(std::move(logger)),
-        common_service_(std::move(common_service)),
-        work_dir_(std::move(work_path)),
-        upload_batch_size_(10),      // 默认每次上传10条
-        upload_interval_ms_(5000) {  // 默认5秒间隔
-    if (logger_ == nullptr) {
-      logger_ = spdlog::stdout_color_mt("buried");
-    }
-    std::string key = AESCrypt::GetKey("buried_salt", "buried_password");
-    crypt_ = std::make_unique<AESCrypt>(key);
-    SPDLOG_LOGGER_INFO(logger_, "BuriedReportImpl init success");
-    Context::GetGlobalContext().GetReportStrand().post([this]() { Init_(); });
-  }
+  BuriedReportImpl(std::shared_ptr<spdlog::logger> logger, const CommonService& service,
+                   const std::filesystem::path& dir)
+      : logger_(logger ? std::move(logger) : spdlog::default_logger()),
+        http_(HttpTarget::Parse(service.host, service.port, service.topic)),
+        directory_lock_(dir),
+        db_(dir / "buried.db"),
+        metadata_(Metadata(service, db_)) {}
 
-  ~BuriedReportImpl() = default;
+  ~BuriedReportImpl() { Stop(); }
 
-  void Start();
-
-  void InsertData(const BuriedData& data);
-  
-  // 动态配置上传参数
-  bool SetUploadConfig(uint32_t batch_size, uint32_t interval_ms);
-  
-  // 获取当前上传配置
-  void GetUploadConfig(uint32_t* batch_size, uint32_t* interval_ms);
-
- private:
-  void Init_();
-
-  void ReportCache_();
-
-  void NextCycle_();
-
-  BuriedDb::Data MakeDbData_(const BuriedData& data);
-
-  std::string GenReportData_(const std::vector<BuriedDb::Data>& datas);
-
-  bool ReportData_(const std::string& data);
-
- private:
-  std::shared_ptr<spdlog::logger> logger_;
-  std::string work_dir_;
-  std::unique_ptr<BuriedDb> db_;
-  CommonService common_service_;
-  std::unique_ptr<buried::Crypt> crypt_;
-
-  std::unique_ptr<boost::asio::deadline_timer> timer_;
-
-  std::vector<BuriedDb::Data> data_caches_;
-  
-  // 动态配置参数（线程安全）
-  std::atomic<uint32_t> upload_batch_size_;   // 每次上传数据条数
-  std::atomic<uint32_t> upload_interval_ms_;  // 上传间隔毫秒数
-  std::mutex config_mutex_;                   // 配置变更保护锁
-};
-
-void BuriedReportImpl::Init_() {
-  std::filesystem::path db_path = work_dir_;
-  SPDLOG_LOGGER_INFO(logger_, "BuriedReportImpl init db path: {}",
-                     db_path.string());
-  db_path /= kDbName;
-  db_ = std::make_unique<BuriedDb>(db_path.string());
-}
-
-void BuriedReportImpl::Start() {
-  SPDLOG_LOGGER_INFO(logger_, "BuriedReportImpl start");
-
-  uint32_t interval_ms = upload_interval_ms_.load();
-  timer_ = std::make_unique<boost::asio::deadline_timer>(
-      Context::GetGlobalContext().GetMainContext(),
-      boost::posix_time::milliseconds(interval_ms));
-
-  timer_->async_wait(Context::GetGlobalContext().GetReportStrand().wrap(
-      [this](const boost::system::error_code& ec) {
-        if (ec) {
-          logger_->error("BuriedReportImpl::Start error: {}", ec.message());
-          return;
-        }
-        ReportCache_();
-      }));
-}
-
-void BuriedReportImpl::InsertData(const BuriedData& data) {
-  Context::GetGlobalContext().GetReportStrand().post(
-      [this, data]() { db_->InsertData(MakeDbData_(data)); });
-}
-
-bool BuriedReportImpl::ReportData_(const std::string& data) {
-  HttpReporter reporter(logger_);
-  return reporter.Host(common_service_.host)
-      .Topic(common_service_.topic)
-      .Port(common_service_.port)
-      .Body(data)
-      .Report();
-}
-
-void BuriedReportImpl::ReportCache_() {
-  SPDLOG_LOGGER_INFO(logger_, "BuriedReportImpl report cache");
-  if (data_caches_.empty()) {
-    uint32_t batch_size = upload_batch_size_.load();
-    data_caches_ = db_->QueryData(static_cast<int32_t>(batch_size));
-    SPDLOG_LOGGER_INFO(logger_, "BuriedReportImpl query {} data items", batch_size);
-  }
-
-  if (!data_caches_.empty()) {
-    std::string report_data = GenReportData_(data_caches_);
-    if (ReportData_(report_data)) {
-      db_->DeleteDatas(data_caches_);
-      data_caches_.clear();
-    }
-  }
-
-  NextCycle_();
-}
-
-std::string BuriedReportImpl::GenReportData_(
-    const std::vector<BuriedDb::Data>& datas) {
-  nlohmann::json json_datas;
-  for (const auto& data : datas) {
-    std::string content =
-        crypt_->Decrypt(data.content.data(), data.content.size());
-    SPDLOG_LOGGER_INFO(logger_, "BuriedReportImpl report data content size: {}",
-                       data.content.size());
-    json_datas.push_back(content);
-  }
-  std::string ret = json_datas.dump();
-  return ret;
-}
-
-BuriedDb::Data BuriedReportImpl::MakeDbData_(const BuriedData& data) {
-  BuriedDb::Data db_data;
-  db_data.id = -1;
-  db_data.priority = data.priority;
-  db_data.timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::system_clock::now().time_since_epoch())
-                          .count();
-  nlohmann::json json_data;
-  json_data["title"] = data.title;
-  json_data["data"] = data.data;
-  json_data["user_id"] = common_service_.user_id;
-  json_data["app_version"] = common_service_.app_version;
-  json_data["app_name"] = common_service_.app_name;
-  json_data["custom_data"] = common_service_.custom_data;
-  json_data["system_version"] = common_service_.system_version;
-  json_data["device_name"] = common_service_.device_name;
-  json_data["device_id"] = common_service_.device_id;
-  json_data["buried_version"] = common_service_.buried_version;
-  json_data["lifecycle_id"] = common_service_.lifecycle_id;
-  json_data["priority"] = data.priority;
-  json_data["timestamp"] = CommonService::GetNowDate();
-  json_data["process_time"] = CommonService::GetProcessTime();
-  json_data["report_id"] = CommonService::GetRandomId();
-  std::string report_data = crypt_->Encrypt(json_data.dump());
-  db_data.content = std::vector<char>(report_data.begin(), report_data.end());
-  SPDLOG_LOGGER_INFO(logger_, "BuriedReportImpl insert data size: {}",
-                     db_data.content.size());
-
-  return db_data;
-}
-
-void BuriedReportImpl::NextCycle_() {
-  SPDLOG_LOGGER_INFO(logger_, "BuriedReportImpl next cycle");
-  uint32_t interval_ms = upload_interval_ms_.load();
-  timer_->expires_at(timer_->expires_at() + boost::posix_time::milliseconds(interval_ms));
-  timer_->async_wait([this](const boost::system::error_code& ec) {
-    if (ec) {
-      logger_->error("BuriedReportImpl::NextCycle_ error: {}", ec.message());
+  void Start() {
+    std::lock_guard lifecycle(lifecycle_mutex_);
+    std::lock_guard lock(mutex_);
+    if (running_ || stopping_) {
       return;
     }
-    Context::GetGlobalContext().GetReportStrand().post(
-        [this]() { ReportCache_(); });
-  });
-}
+    writer_ = std::thread([this] { WriteLoop(); });
+    uploader_ = std::jthread([this](std::stop_token stop) { UploadLoop(stop); });
+    running_ = true;
+  }
 
-bool BuriedReportImpl::SetUploadConfig(uint32_t batch_size, uint32_t interval_ms) {
-  std::lock_guard<std::mutex> lock(config_mutex_);
-  
-  // 参数验证
-  if (batch_size > 0) {
-    if (batch_size < 1 || batch_size > 100) {
-      SPDLOG_LOGGER_WARN(logger_, "Invalid batch_size: {}, must be 1-100", batch_size);
-      return false;
+  void Stop() {
+    std::lock_guard lifecycle(lifecycle_mutex_);
+    {
+      std::lock_guard lock(mutex_);
+      stopping_ = true;
+    }
+    writes_.notify_one();
+    uploader_.request_stop();
+    if (writer_.joinable()) {
+      writer_.join();
+    }
+    if (uploader_.joinable()) {
+      uploader_.join();
     }
   }
-  
-  if (interval_ms > 0) {
-    if (interval_ms < 100 || interval_ms > 60000) {
-      SPDLOG_LOGGER_WARN(logger_, "Invalid interval_ms: {}, must be 100-60000", interval_ms);
+
+  bool InsertData(BuriedData data) {
+    {
+      std::lock_guard lock(mutex_);
+      if (!running_ || stopping_ || failed_ || accepted_ - committed_ >= kMaxPending) {
+        return false;
+      }
+      queue_.push_back({std::move(data), WallClock::now()});
+      ++accepted_;
+    }
+    writes_.notify_one();
+    return true;
+  }
+
+  bool Flush() {
+    std::unique_lock lock(mutex_);
+    if (!running_) {
       return false;
     }
+    // Reports accepted after this snapshot do not extend the caller's wait.
+    const auto target = accepted_;
+    flushed_.wait(lock, [&] { return committed_ >= target || failed_; });
+    return committed_ >= target;
   }
-  
-  // 更新配置
-  if (batch_size > 0) {
-    uint32_t old_batch = upload_batch_size_.exchange(batch_size);
-    SPDLOG_LOGGER_INFO(logger_, "Upload batch size changed: {} -> {}", old_batch, batch_size);
+
+  bool SetUploadConfig(uint32_t batch_size, uint32_t interval_ms) {
+    if (!BuriedReport::ValidConfig(batch_size, interval_ms)) {
+      return false;
+    }
+    std::lock_guard lock(mutex_);
+    if (batch_size) {
+      batch_size_ = batch_size;
+    }
+    if (interval_ms && interval_.count() != interval_ms) {
+      interval_ = std::chrono::milliseconds(interval_ms);
+      schedule_.notify_one();
+    }
+    return true;
   }
-  
-  if (interval_ms > 0) {
-    uint32_t old_interval = upload_interval_ms_.exchange(interval_ms);
-    SPDLOG_LOGGER_INFO(logger_, "Upload interval changed: {}ms -> {}ms", old_interval, interval_ms);
-    
-    // 如果定时器已经启动，需要重新调度
-    if (timer_) {
-      Context::GetGlobalContext().GetReportStrand().post([this]() {
-        timer_->cancel();  // 取消当前定时器
-        uint32_t new_interval = upload_interval_ms_.load();
-        timer_->expires_from_now(boost::posix_time::milliseconds(new_interval));
-        timer_->async_wait([this](const boost::system::error_code& ec) {
-          if (ec && ec != boost::asio::error::operation_aborted) {
-            logger_->error("BuriedReportImpl::SetUploadConfig timer error: {}", ec.message());
+
+  void GetUploadConfig(uint32_t* batch_size, uint32_t* interval_ms) {
+    std::lock_guard lock(mutex_);
+    if (batch_size) {
+      *batch_size = batch_size_;
+    }
+    if (interval_ms) {
+      *interval_ms = static_cast<uint32_t>(interval_.count());
+    }
+  }
+
+ private:
+  BuriedDb::Data Encode(Event& event) {
+    auto& data = event.data;
+    auto json = metadata_;
+    json["title"] = std::move(data.title);
+    json["data"] = std::move(data.data);
+    json["priority"] = data.priority;
+    json["timestamp"] = CommonService::GetNowDate(WallClock::to_time_t(event.created));
+    json["report_id"] = CommonService::GetRandomId();
+    const auto encrypted = encoder_.Encrypt(json.dump(-1, ' ', false, Json::error_handler_t::replace));
+    if (encrypted.empty()) {
+      throw std::runtime_error("Failed to encode cache record");
+    }
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(event.created.time_since_epoch());
+    return {-1, data.priority, static_cast<uint64_t>(ms.count()), {encrypted.begin(), encrypted.end()}};
+  }
+
+  void WriteLoop() noexcept {
+    try {
+      std::vector<Event> events;
+      std::vector<BuriedDb::Data> rows;
+      events.reserve(kWriteBatch);
+      rows.reserve(kWriteBatch);
+      for (;;) {
+        {
+          std::unique_lock lock(mutex_);
+          writes_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+          if (queue_.empty()) {
             return;
           }
-          if (!ec) {
-            ReportCache_();
+          while (!queue_.empty() && events.size() < kWriteBatch) {
+            events.push_back(std::move(queue_.front()));
+            queue_.pop_front();
           }
-        });
-      });
+        }
+        for (auto& event : events) {
+          rows.push_back(Encode(event));
+        }
+        db_.InsertDatas(rows);
+        {
+          std::lock_guard lock(mutex_);
+          committed_ += rows.size();
+        }
+        flushed_.notify_all();
+        events.clear();
+        rows.clear();
+      }
+    } catch (...) {
+      {
+        std::lock_guard lock(mutex_);
+        failed_ = true;
+      }
+      flushed_.notify_all();
+      logger_->error("Local event commit failed. Further reports are disabled for this instance.");
     }
   }
-  
-  return true;
-}
 
-void BuriedReportImpl::GetUploadConfig(uint32_t* batch_size, uint32_t* interval_ms) {
-  if (batch_size) {
-    *batch_size = upload_batch_size_.load();
+  enum class Outcome { Complete, Retry, Split };
+
+  Outcome Upload(uint32_t& limit, std::stop_token stop) {
+    auto rows = db_.QueryData(static_cast<int32_t>(limit));
+    Json payload = Json::array();
+    std::erase_if(rows, [&](const auto& row) {
+      auto text =
+          row.content.empty() ? std::string{} : decoder_.Decrypt(row.content.data(), row.content.size());
+      const auto first = text.find_first_not_of(" \r\n\t");
+      if (first == std::string::npos || text[first] != '{' || !Json::accept(text)) {
+        db_.RejectData(row.id, "invalid cache record");
+        return true;
+      }
+      // The existing server expects an array of serialized JSON strings.
+      payload.push_back(std::move(text));
+      return false;
+    });
+    if (rows.empty() || stop.stop_requested()) {
+      return Outcome::Complete;
+    }
+
+    const auto response = http_.Report(payload.dump(), stop);
+    if (response.Acknowledged()) {
+      db_.DeleteDatas(rows);
+      return Outcome::Complete;
+    }
+    if (response.status == 413 || response.status == 422) {
+      if (rows.size() == 1) {
+        db_.RejectData(rows.front().id, "HTTP " + std::to_string(response.status));
+        return Outcome::Complete;
+      }
+      limit = static_cast<uint32_t>(rows.size() / 2);
+      return Outcome::Split;
+    }
+    if (!stop.stop_requested()) {
+      logger_->warn("Upload not acknowledged (HTTP {}). Keeping {} events.", response.status, rows.size());
+    }
+    return Outcome::Retry;
   }
-  if (interval_ms) {
-    *interval_ms = upload_interval_ms_.load();
+
+  void UploadLoop(std::stop_token stop) {
+    std::unique_lock lock(mutex_);
+    auto interval = interval_;
+    auto next = Clock::now() + interval;
+    uint32_t limit = 0;
+    unsigned retries = 0;
+    while (!stop.stop_requested()) {
+      if (schedule_.wait_until(lock, stop, next, [&] { return interval_ != interval; })) {
+        interval = interval_;
+        if (retries == 0) {
+          next = Clock::now() + interval;
+        }
+        continue;
+      }
+      if (stop.stop_requested()) {
+        return;
+      }
+      limit = limit ? (std::min)(batch_size_, limit) : batch_size_;
+      lock.unlock();
+      Outcome outcome = Outcome::Retry;
+      try {
+        outcome = Upload(limit, stop);
+      } catch (const std::exception& e) {
+        logger_->warn("Upload failed: {}", e.what());
+      } catch (...) {
+        logger_->warn("Upload failed");
+      }
+      lock.lock();
+      interval = interval_;
+      if (outcome == Outcome::Split) {
+        next = Clock::now();
+      } else if (outcome == Outcome::Retry) {
+        const auto delay = (std::max)(interval, 1000ms) * (1u << retries);
+        next = Clock::now() + (std::min)(delay, 60000ms);
+        retries = (std::min)(retries + 1, 6u);
+        limit = 0;
+      } else {
+        retries = 0;
+        limit = 0;
+        next = Clock::now() + interval;
+      }
+    }
   }
-}
 
-// ========
+  std::shared_ptr<spdlog::logger> logger_;
+  HttpReporter http_;
+  QueueLock directory_lock_;
+  BuriedDb db_;
+  const Json metadata_;
+  AESCrypt encoder_{CacheKey()};
+  AESCrypt decoder_{CacheKey()};
 
-BuriedReport::BuriedReport(std::shared_ptr<spdlog::logger> logger,
-                           CommonService common_service, std::string work_path)
-    : impl_(std::make_unique<BuriedReportImpl>(
-          std::move(logger), std::move(common_service), std::move(work_path))) {
-}
+  std::mutex lifecycle_mutex_;
+  std::mutex mutex_;
+  std::condition_variable writes_;
+  std::condition_variable flushed_;
+  std::condition_variable_any schedule_;
+  std::deque<Event> queue_;
+  uint64_t accepted_ = 0;
+  uint64_t committed_ = 0;
+  bool running_ = false;
+  bool stopping_ = false;
+  bool failed_ = false;
+  uint32_t batch_size_ = 10;
+  std::chrono::milliseconds interval_{5000};
+  std::thread writer_;
+  std::jthread uploader_;
+};
 
+BuriedReport::BuriedReport(std::shared_ptr<spdlog::logger> logger, CommonService service,
+                           const std::filesystem::path& dir)
+    : impl_(std::make_unique<BuriedReportImpl>(std::move(logger), service, dir)) {}
+BuriedReport::~BuriedReport() = default;
 void BuriedReport::Start() { impl_->Start(); }
+bool BuriedReport::InsertData(BuriedData data) { return impl_->InsertData(std::move(data)); }
+bool BuriedReport::Flush() { return impl_->Flush(); }
+void BuriedReport::Stop() { impl_->Stop(); }
 
-void BuriedReport::InsertData(const BuriedData& data) {
-  impl_->InsertData(data);
+bool BuriedReport::ValidConfig(uint32_t batch_size, uint32_t interval_ms) {
+  return batch_size <= 100 && (interval_ms == 0 || (interval_ms >= 100 && interval_ms <= 60000));
 }
 
 bool BuriedReport::SetUploadConfig(uint32_t batch_size, uint32_t interval_ms) {
@@ -276,7 +328,5 @@ bool BuriedReport::SetUploadConfig(uint32_t batch_size, uint32_t interval_ms) {
 void BuriedReport::GetUploadConfig(uint32_t* batch_size, uint32_t* interval_ms) {
   impl_->GetUploadConfig(batch_size, interval_ms);
 }
-
-BuriedReport::~BuriedReport() {}
 
 }  // namespace buried

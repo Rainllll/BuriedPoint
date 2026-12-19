@@ -2,7 +2,7 @@
 #include <iostream>
 #include <thread>
 
-#include "include/buried.h"
+#include "../include/buried.h"
 
 int main() {
     std::cout << "=== BuriedPoint 优先级演示 ===" << std::endl;
@@ -16,8 +16,8 @@ int main() {
     
     // 2. 配置服务
     BuriedConfig config;
-    config.host = "httpbin.org";
-    config.port = "443";
+    config.host = "127.0.0.1";
+    config.port = "5678";
     config.topic = "priority_test";
     config.user_id = "demo_user";
     config.app_version = "1.0.0";

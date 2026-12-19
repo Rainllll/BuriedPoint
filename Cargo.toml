@@ -1,0 +1,8 @@
+[workspace]
+members = ["sdk"]
+exclude = ["server"]
+resolver = "2"
+
+[profile.release]
+lto = "thin"
+strip = "debuginfo"

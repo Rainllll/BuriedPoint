@@ -1,8 +1,9 @@
 #pragma once
 
-#include <stdint.h>
-
+#include <cstdint>
+#include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -12,24 +13,22 @@ class BuriedDbImpl;
 class BuriedDb {
  public:
   struct Data {
-    int32_t id;
-    int32_t priority;
+    int64_t id;
+    int64_t priority;
     uint64_t timestamp;
     std::vector<char> content;
   };
 
- public:
-  BuriedDb(std::string db_path);
-
+  explicit BuriedDb(const std::filesystem::path& db_path);
   ~BuriedDb();
 
   void InsertData(const Data& data);
-
+  void InsertDatas(std::span<const Data> rows);
   void DeleteData(const Data& data);
-
-  void DeleteDatas(const std::vector<Data>& datas);
-
+  void DeleteDatas(std::span<const Data> rows);
+  void RejectData(int64_t id, const std::string& reason);
   std::vector<Data> QueryData(int32_t limit);
+  std::string GetOrCreateDeviceId(const std::string& fallback);
 
  private:
   std::unique_ptr<BuriedDbImpl> impl_;

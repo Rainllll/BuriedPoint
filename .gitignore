@@ -2,6 +2,7 @@
 build/
 build_*/
 out/
+/target/
 
 # IDE 配置
 .vscode/

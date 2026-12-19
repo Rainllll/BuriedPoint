@@ -11,9 +11,34 @@ option(BUILD_BURIED_STATIC_LIBS "构建静态链接库" ON)  # 默认构建静�
 option(BUILD_BURIED_EXAMPLES "构建示例程序" OFF)      # 默认不构建示例
 option(BUILD_BURIED_TEST "构建单元测试" OFF)          # 默认不构建测试
 option(BUILD_BURIED_FOR_MT "使用/MT运行时库（静态链接运行时库）" OFF)
+option(BURIED_USE_RUST "使用 Rust 实现的 SDK（保留 C 接口）" OFF)
+
+if(NOT BUILD_BURIED_STATIC_LIBS AND NOT BUILD_BURIED_SHARED_LIBS)
+    message(FATAL_ERROR "Enable at least one Buried library target")
+endif()
+
+if(BUILD_BURIED_TEST)
+    enable_testing()
+    function(buried_add_delivery_test)
+        if(TARGET Buried_shared)
+            find_package(Python3 3.8 COMPONENTS Interpreter QUIET)
+            if(Python3_Interpreter_FOUND)
+                add_test(NAME DeliveryTests COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/test_delivery.py" "$<TARGET_FILE:Buried_shared>")
+                set_tests_properties(DeliveryTests PROPERTIES TIMEOUT 90)
+            endif()
+        endif()
+    endfunction()
+endif()
+
+if(BURIED_USE_RUST)
+    add_subdirectory(sdk)
+    return()
+endif()
 
 # 跨平台编译器配置
 if(MSVC)
+    add_compile_options(/utf-8)
     # Windows MSVC编译器配置
     # 多进程编译选项（加快编译速度）
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /MP")
@@ -93,12 +118,8 @@ include_directories(${INCDIRS})
 message(STATUS "CMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}")
 message(STATUS "CMAKE_SYSTEM_NAME=${CMAKE_SYSTEM_NAME}")
 
-# 根据构建类型定义预处理宏
-if("${CMAKE_BUILD_TYPE}" STREQUAL "Debug")
-    add_definitions(-DDEBUG)    # 调试模式定义DEBUG宏
-else()
-    add_definitions(-DNDEBUG)   # 发布模式定义NDEBUG宏
-endif()
+# 支持 Visual Studio 等多配置生成器。Release 的 NDEBUG 由工具链设置。
+add_compile_definitions($<$<CONFIG:Debug>:DEBUG>)
 
 # 添加子目录（核心代码）
 add_subdirectory(src)

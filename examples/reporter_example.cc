@@ -2,19 +2,16 @@
 #include <iostream>
 #include <thread>
 
-#include "src/context/context.h"
 #include "src/report/buried_report.h"
 
 int main() {
-  buried::Context::GetGlobalContext().Start();
-
   buried::CommonService common_service;
   common_service.app_name = "test_app";
   common_service.app_version = "1.0.0";
   common_service.host = "localhost";
   common_service.topic = "test_topic";
   common_service.port = "5678";
-  buried::BuriedReport buried_report(nullptr, common_service, "D:/");
+  buried::BuriedReport buried_report(nullptr, common_service, "./data/reporter/buried");
   buried_report.Start();
 
   std::thread t1([&]() {
@@ -40,6 +37,5 @@ int main() {
   });
   t1.join();
   t2.join();
-  std::this_thread::sleep_for(std::chrono::hours(1));
-  return 0;
+  return buried_report.Flush() ? 0 : 1;
 }

@@ -1,7 +1,6 @@
-#pragma once
+﻿#pragma once
 
-#include <atomic>
-#include <memory>
+#include <mutex>
 #include <thread>
 
 #include "boost/asio/io_context.hpp"
@@ -26,6 +25,7 @@ class Context {
   Strand& GetReportStrand() { return report_strand_; }
 
   IOContext& GetMainContext() { return main_context_; }
+  IOContext& GetReportContext() { return report_context_; }
 
   void Start();
 
@@ -42,11 +42,9 @@ class Context {
   boost::asio::io_context::strand main_strand_;
   boost::asio::io_context::strand report_strand_;
 
-  std::unique_ptr<std::thread> main_thread_;
-  std::unique_ptr<std::thread> report_thread_;
-
-  std::atomic<bool> is_start_{false};
-  std::atomic<bool> is_stop_{false};
+  std::once_flag started_;
+  std::thread main_thread_;
+  std::thread report_thread_;
 };
 
 }  // namespace buried
